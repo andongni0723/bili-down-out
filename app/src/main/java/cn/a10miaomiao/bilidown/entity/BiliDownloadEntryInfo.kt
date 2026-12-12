@@ -3,6 +3,11 @@ package cn.a10miaomiao.bilidown.entity
 import android.os.Parcelable
 import kotlinx.parcelize.Parcelize
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.builtins.serializer
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.JsonTransformingSerializer
+import kotlinx.serialization.json.longOrNull
 
 @Serializable
 @Parcelize
@@ -30,6 +35,7 @@ data class BiliDownloadEntryInfo(
     val bvid: String? = null,
     val owner_id: Long? = null,
     var page_data: PageInfo? = null,
+    @Serializable(with = SeasonIdSerializer::class)
     val season_id: String? = null,
     val source: SourceInfo? = null,
     var ep: EpInfo? = null,
@@ -104,4 +110,14 @@ data class BiliDownloadEntryInfo(
         val sort_index: Int = 0,
     ): Parcelable
 
+}
+
+private object SeasonIdSerializer : JsonTransformingSerializer<String>(String.serializer()) {
+    override fun transformDeserialize(element: JsonElement): JsonElement {
+        return if (element is JsonPrimitive && !element.isString && element.longOrNull != null) {
+            JsonPrimitive(element.content)
+        } else {
+            element
+        }
+    }
 }

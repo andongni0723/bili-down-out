@@ -1,6 +1,7 @@
 package cn.a10miaomiao.bilidown.common
 
 import cn.a10miaomiao.bilidown.entity.BiliDownloadEntryInfo
+import kotlinx.serialization.json.Json
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -33,26 +34,27 @@ class BiliEntryJsonParserTest {
     }
 
     @Test
-    fun `parseOrNull with valid minimal json returns parsed object`() {
-        val json = """
-            {
-                "is_completed": true,
-                "total_bytes": 1024,
-                "downloaded_bytes": 1024,
-                "title": "测试视频",
-                "cover": "http://example.com/cover.jpg",
-                "prefered_video_quality": 80,
-                "guessed_total_bytes": 1024,
-                "total_time_milli": 60000,
-                "danmaku_count": 100
-            }
-        """.trimIndent()
-
-        val result = BiliEntryJsonParser.parseOrNull(json)
+    fun `parseOrNull accepts numeric season id`() {
+        val result = BiliEntryJsonParser.parseOrNull(entryJsonWithSeasonId("0"))
         assertNotNull(result)
         assertEquals("测试视频", result!!.title)
         assertEquals(1024L, result.total_bytes)
         assertTrue(result.is_completed)
+        assertEquals("0", result.season_id)
+    }
+
+    @Test
+    fun `entry model accepts numeric and quoted season ids in strict JSON`() {
+        val cases = listOf(
+            "0" to "0",
+            "4294967296" to "4294967296",
+            "\"12345\"" to "12345",
+            "null" to null,
+        )
+        for ((input, expectedId) in cases) {
+            val entry = Json.decodeFromString(BiliDownloadEntryInfo.serializer(), entryJsonWithSeasonId(input))
+            assertEquals(expectedId, entry.season_id)
+        }
     }
 
     @Test
@@ -205,4 +207,19 @@ class BiliEntryJsonParserTest {
         assertNotNull(result)
         assertEquals("视频标题第一集", result!!.name)
     }
+
+    private fun entryJsonWithSeasonId(seasonId: String) = """
+        {
+            "is_completed": true,
+            "total_bytes": 1024,
+            "downloaded_bytes": 1024,
+            "title": "测试视频",
+            "cover": "http://example.com/cover.jpg",
+            "prefered_video_quality": 80,
+            "guessed_total_bytes": 1024,
+            "total_time_milli": 60000,
+            "danmaku_count": 100,
+            "season_id": $seasonId
+        }
+    """.trimIndent()
 }
