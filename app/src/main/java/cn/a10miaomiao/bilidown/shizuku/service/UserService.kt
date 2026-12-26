@@ -6,9 +6,11 @@ import android.system.Os
 import android.util.Log
 import androidx.annotation.Keep
 import cn.a10miaomiao.bilidown.callback.ProgressCallback
+import cn.a10miaomiao.bilidown.common.Av1Muxer
 import cn.a10miaomiao.bilidown.common.BiliEntryJsonParser
 import cn.a10miaomiao.bilidown.common.CommandUtil
 import cn.a10miaomiao.bilidown.common.MiaoLog
+import cn.a10miaomiao.bilidown.common.copyToCancellable
 import cn.a10miaomiao.bilidown.entity.BiliDownloadEntryAndPathInfo
 import cn.a10miaomiao.bilidown.entity.BiliDownloadEntryInfo
 import cn.a10miaomiao.bilidown.entity.VideoOutInfo
@@ -16,6 +18,7 @@ import cn.a10miaomiao.bilidown.shizuku.IUserService
 import io.microshow.rxffmpeg.RxFFmpegCommandList
 import io.microshow.rxffmpeg.RxFFmpegInvoke
 import io.microshow.rxffmpeg.RxFFmpegSubscriber
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -31,6 +34,9 @@ class UserService: IUserService.Stub, CoroutineScope {
     private val job: Job = Job()
     override val coroutineContext: CoroutineContext
         get() = Dispatchers.IO + job
+
+    @Volatile
+    private var currentExport: ShizukuRxFFmpegSubscriber? = null
 
     /**
      * Constructor is required.
@@ -59,6 +65,7 @@ class UserService: IUserService.Stub, CoroutineScope {
     override fun destroy() {
         Log.i("UserService", "destroy")
         job.cancel()
+        currentExport?.discardUnfinishedOutput()
         System.exit(0)
     }
 
@@ -150,10 +157,9 @@ class UserService: IUserService.Stub, CoroutineScope {
                 return "找不到视频文件夹：${entry.videoDirName}"
             }
             // 直接复制mp4文件
-            callback?.onStart(videoOutInfo)
-            launch {
+            beginExport(myRxFFmpegSubscriber)
+            launchExport(myRxFFmpegSubscriber) {
                 copyFile(videoFile, outFile)
-                callback?.onFinish(videoOutInfo)
             }
             return null
         }
@@ -173,7 +179,7 @@ class UserService: IUserService.Stub, CoroutineScope {
             if (blvFiles.isEmpty()) {
                 return "找不到视频文件：0.blv"
             }
-            callback?.onStart(videoOutInfo)
+            beginExport(myRxFFmpegSubscriber)
             mergerVideos(
                 blvFiles,
                 outFile,
@@ -187,16 +193,37 @@ class UserService: IUserService.Stub, CoroutineScope {
                 return "找不到视频文件"
             }
             if (!audioFile.exists()) {
-                callback?.onStart(videoOutInfo)
-                launch {
+                beginExport(myRxFFmpegSubscriber)
+                launchExport(myRxFFmpegSubscriber) {
                     copyFile(videoFile, outFile)
-                    callback?.onFinish(videoOutInfo)
                 }
                 return null
             }
-            callback?.onStart(videoOutInfo)
+            beginExport(myRxFFmpegSubscriber)
             mergerVideoAndAudio(videoFile, audioFile, outFile, myRxFFmpegSubscriber)
             return null
+        }
+    }
+
+    private fun beginExport(subscriber: ShizukuRxFFmpegSubscriber) {
+        currentExport = subscriber
+        subscriber.begin()
+    }
+
+    private fun launchExport(
+        subscriber: RxFFmpegSubscriber,
+        block: suspend () -> Unit,
+    ) {
+        launch {
+            try {
+                block()
+                subscriber.onFinish()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                e.printStackTrace()
+                subscriber.onError(e.message ?: e.toString())
+            }
         }
     }
 
@@ -204,16 +231,11 @@ class UserService: IUserService.Stub, CoroutineScope {
         inputFile: File,
         outFile: File
     ) {
-        val fileInputStream = FileInputStream(inputFile)
-        val fileOutputStream = FileOutputStream(outFile)
-        val buffer = ByteArray(1024)
-        var byteRead: Int
-        while (-1 != fileInputStream.read(buffer).also { byteRead = it }) {
-            fileOutputStream.write(buffer, 0, byteRead)
+        FileInputStream(inputFile).use { input ->
+            FileOutputStream(outFile).use { output ->
+                input.copyToCancellable(output)
+            }
         }
-        fileInputStream.close()
-        fileOutputStream.flush()
-        fileOutputStream.close()
     }
 
     private fun mergerVideoAndAudio(
@@ -225,12 +247,18 @@ class UserService: IUserService.Stub, CoroutineScope {
         if (outFile.parentFile!!.exists()){
             outFile.parentFile!!.mkdir()
         }
+        if (Av1Muxer.isAv1(videoFile)) {
+            launchExport(subscriber) {
+                Av1Muxer.merge(videoFile, audioFile, outFile, subscriber::onProgress)
+            }
+            return
+        }
         val commands = RxFFmpegCommandList().apply {
             append("-i")
             append(videoFile.absolutePath)
             append("-i")
             append(audioFile.absolutePath)
-            append("-c:v")
+            append("-c")
             append("copy")
             append("-strict")
             append("experimental")

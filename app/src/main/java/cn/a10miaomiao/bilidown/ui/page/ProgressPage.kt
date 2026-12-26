@@ -59,6 +59,8 @@ sealed class ProgressPageAction {
         val record: OutRecord
     ) : ProgressPageAction()
 
+    object CancelTask : ProgressPageAction()
+
     class RemoveTask(
         val record: OutRecord,
     ) : ProgressPageAction()
@@ -104,6 +106,10 @@ fun ProgressPagePresenter(
                 val biliDownService = BiliDownService.getService(context)
                 biliDownService.startTask(it.record)
             }
+            is ProgressPageAction.CancelTask -> {
+                val biliDownService = BiliDownService.getService(context)
+                biliDownService.cancelTask()
+            }
             is ProgressPageAction.RemoveTask -> {
                 val biliDownService = BiliDownService.getService(context)
                 biliDownService.delTask(it.record, false)
@@ -120,6 +126,7 @@ fun ProgressPagePresenter(
 @Composable
 fun TaskProgress(
     status: TaskStatus,
+    onCancelClick: () -> Unit,
 ) {
     if (status is TaskStatus.InIdle) {
         Column(
@@ -205,6 +212,9 @@ fun TaskProgress(
                                 )
                             }
                         }
+                        TextButton(onClick = onCancelClick) {
+                            Text(if (status is TaskStatus.Error) "移除" else "取消")
+                        }
                     }
                     LinearProgressIndicator(
                         progress = status.progress,
@@ -288,7 +298,12 @@ fun ProgressPage(
             )
         }
         item("TaskProgress") {
-            TaskProgress(status = state.status)
+            TaskProgress(
+                status = state.status,
+                onCancelClick = {
+                    channel.trySend(ProgressPageAction.CancelTask)
+                },
+            )
         }
         if (state.recordList.isNotEmpty()) {
             item("RecordList-head") {

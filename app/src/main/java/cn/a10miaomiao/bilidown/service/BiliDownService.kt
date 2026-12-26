@@ -4,12 +4,17 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.widget.Toast
 import androidx.documentfile.provider.DocumentFile
 import cn.a10miaomiao.bilidown.BiliDownApp
+import cn.a10miaomiao.bilidown.common.Av1Muxer
 import cn.a10miaomiao.bilidown.common.BiliEntryJsonParser
 import cn.a10miaomiao.bilidown.common.CommandUtil
+import cn.a10miaomiao.bilidown.common.FFmpegRunner
+import cn.a10miaomiao.bilidown.common.copyToCancellable
 import cn.a10miaomiao.bilidown.common.file.MiaoDocumentFile
 import cn.a10miaomiao.bilidown.db.AppDatabase
 import cn.a10miaomiao.bilidown.db.dao.OutRecord
@@ -18,12 +23,15 @@ import cn.a10miaomiao.bilidown.shizuku.util.RemoteServiceUtil
 import cn.a10miaomiao.bilidown.state.AppState
 import cn.a10miaomiao.bilidown.state.TaskStatus
 import io.microshow.rxffmpeg.RxFFmpegCommandList
-import io.microshow.rxffmpeg.RxFFmpegInvoke
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -40,6 +48,17 @@ class BiliDownService :
         private val channel = Channel<BiliDownService>()
         private var _instance: BiliDownService? = null
 
+        // 应用退到后台后系统会销毁本Service，导出任务不随之中断，因此相关状态保存在这里
+        private val exportScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        private var exportJob: Job? = null
+
+        // 不为null时，当前任务在Shizuku用户服务进程中执行
+        @Volatile
+        private var remoteOutFile: File? = null
+
+        @Volatile
+        private var isCancelRequested = false
+
 //        val instance get() = _instance
 
         suspend fun getService(context: Context): BiliDownService {
@@ -53,6 +72,22 @@ class BiliDownService :
         fun startService(context: Context) {
             val intent = Intent(context, BiliDownService::class.java)
             context.startService(intent)
+        }
+
+        private fun onExportProcessDied(appState: AppState) {
+            val outFile = remoteOutFile ?: return
+            val status = appState.taskStatus.value
+            if (status is TaskStatus.InIdle || status is TaskStatus.Error) {
+                return
+            }
+            outFile.delete()
+            appState.putTaskStatus(
+                if (isCancelRequested) {
+                    TaskStatus.InIdle
+                } else {
+                    TaskStatus.Error(status, "导出进程意外终止")
+                }
+            )
         }
     }
 
@@ -73,7 +108,15 @@ class BiliDownService :
         appDatabase = biliDownApp.database
         appState = biliDownApp.state
         job = Job()
+        val appState = appState
+        RemoteServiceUtil.onUserServiceDied = {
+            // 等Shizuku清理完旧连接后再处理，否则下一个任务会绑定到旧连接
+            Handler(Looper.getMainLooper()).post { onExportProcessDied(appState) }
+        }
         launch {
+            if (appState.taskStatus.value is TaskStatus.InIdle) {
+                removeInterruptedRecords()
+            }
             channel.send(this@BiliDownService)
             appState.taskStatus.collect {
                 if (it is TaskStatus.InIdle) {
@@ -110,6 +153,8 @@ class BiliDownService :
             toast("此视频已导出")
             return false
         }
+        isCancelRequested = false
+        remoteOutFile = null
         // 使用Shizuku
         if (shizukuState.isEnabled) {
             val shizukuUserService = try {
@@ -119,6 +164,7 @@ class BiliDownService :
                 toast("Shizuku连接超时！")
                 return false
             }
+            remoteOutFile = outFile
             val errorMessage = shizukuUserService.exportBiliVideo(
                 entryDirPath,
                 outFile.path,
@@ -165,7 +211,7 @@ class BiliDownService :
                     progress = 0f,
                 )
             )
-            launch {
+            launchExport(outFile) {
                 copyFile(videoFile, outFile)
             }
             return true
@@ -201,10 +247,9 @@ class BiliDownService :
                     progress = 0f
                 )
             )
-            mergerVideos(
-                blvFiles,
-                outFile
-            )
+            launchExport(outFile) {
+                mergerVideos(blvFiles, outFile)
+            }
             return true
         } else {
             val videoFile = File(videoDir, "video.m4s")
@@ -222,7 +267,7 @@ class BiliDownService :
                         progress = 0f,
                     )
                 )
-                launch {
+                launchExport(outFile) {
                     copyFile(videoFile, outFile)
                 }
                 return true
@@ -235,7 +280,9 @@ class BiliDownService :
                     progress = 0f,
                 )
             )
-            mergerVideoAndAudio(videoFile, audioFile, outFile)
+            launchExport(outFile) {
+                mergerVideoAndAudio(videoFile, audioFile, outFile)
+            }
             return true
         }
     }
@@ -274,7 +321,7 @@ class BiliDownService :
                     progress = 0f,
                 )
             )
-            launch {
+            launchExport(outFile) {
                 copyFile(MiaoDocumentFile(this@BiliDownService, videoFile), outFile)
             }
             return true
@@ -310,34 +357,24 @@ class BiliDownService :
                     progress = 0f,
                 )
             )
-            launch {
-                try {
-                    val tempFiles = blvFiles.map {
-                        val tempF = File(getTempPath(), it.name)
-                        it.copyToTemp(tempF)
-                        tempF
-                    }
-                    appState.putTaskStatus(
-                        TaskStatus.InProgress(
-                            name = entry.name,
-                            entryDirPath = entryDirPath,
-                            cover = entry.cover,
-                            progress = 0f
-                        )
-                    )
-                    mergerVideos(
-                        tempFiles,
-                        outFile
-                    )
-                } catch (e: Exception) {
-                    appState.putTaskStatus(
-                        TaskStatus.Error(
-                            appState.taskStatus.value,
-                            e.message ?: e.toString(),
-                        )
-                    )
-                    e.printStackTrace()
+            launchExport(outFile) {
+                val tempFiles = blvFiles.map {
+                    val tempF = File(getTempPath(), it.name)
+                    it.copyToTemp(tempF)
+                    tempF
                 }
+                appState.putTaskStatus(
+                    TaskStatus.InProgress(
+                        name = entry.name,
+                        entryDirPath = entryDirPath,
+                        cover = entry.cover,
+                        progress = 0f
+                    )
+                )
+                mergerVideos(
+                    tempFiles,
+                    outFile
+                )
             }
             return true
         } else {
@@ -358,10 +395,10 @@ class BiliDownService :
                         progress = 0f,
                     )
                 )
-                launch {
+                launchExport(outFile) {
                     copyFile(videoFile, outFile)
                 }
-                return false
+                return true
             }
             appState.putTaskStatus(
                 TaskStatus.CopyingToTemp(
@@ -373,36 +410,116 @@ class BiliDownService :
     //                videoFile = videoFile,
                 )
             )
-            launch {
-                try {
-                    val tempVideoFile = File(getTempPath(), "video.m4s")
-                    val tempAudioFile = File(getTempPath(), "audio.m4s")
-                    videoFile.copyToTemp(tempVideoFile)
-                    audioFile.copyToTemp(tempAudioFile)
-                    appState.putTaskStatus(
-                        TaskStatus.InProgress(
-                            name = entry.name,
-                            entryDirPath = entryDirPath,
-                            cover = entry.cover,
-                            progress = 0f
-                        )
+            launchExport(outFile) {
+                val tempVideoFile = File(getTempPath(), "video.m4s")
+                val tempAudioFile = File(getTempPath(), "audio.m4s")
+                videoFile.copyToTemp(tempVideoFile)
+                audioFile.copyToTemp(tempAudioFile)
+                appState.putTaskStatus(
+                    TaskStatus.InProgress(
+                        name = entry.name,
+                        entryDirPath = entryDirPath,
+                        cover = entry.cover,
+                        progress = 0f
                     )
-                    mergerVideoAndAudio(
-                        tempVideoFile,
-                        tempAudioFile,
-                        outFile
-                    )
-                } catch (e: Exception) {
-                    appState.putTaskStatus(
-                        TaskStatus.Error(
-                            appState.taskStatus.value,
-                            e.message ?: e.toString(),
-                        )
-                    )
-                    e.printStackTrace()
-                }
+                )
+                mergerVideoAndAudio(
+                    tempVideoFile,
+                    tempAudioFile,
+                    outFile
+                )
             }
             return true
+        }
+    }
+
+    private fun launchExport(
+        outFile: File,
+        block: suspend () -> Unit,
+    ) {
+        exportJob = exportScope.launch {
+            try {
+                block()
+                val currentStatus = appState.taskStatus.value
+                putOutRecord(
+                    currentStatus.entryDirPath,
+                    outFile.path,
+                    outFile.name,
+                    currentStatus.cover,
+                    status = OutRecord.STATUS_SUCCESS
+                )
+                deleteTempFiles()
+                appState.putTaskStatus(TaskStatus.InIdle)
+            } catch (e: CancellationException) {
+                discardOutput(outFile)
+                appState.putTaskStatus(TaskStatus.InIdle)
+                throw e
+            } catch (e: Exception) {
+                e.printStackTrace()
+                discardOutput(outFile)
+                appState.putTaskStatus(
+                    TaskStatus.Error(
+                        appState.taskStatus.value,
+                        e.message ?: e.toString(),
+                    )
+                )
+            }
+        }
+    }
+
+    private fun discardOutput(outFile: File) {
+        outFile.delete()
+        deleteTempFiles()
+    }
+
+    private fun deleteTempFiles() {
+        File(getTempPath()).deleteRecursively()
+    }
+
+    private fun updateProgress(progress: Int, progressTime: Long) {
+        val taskStatus = appState.taskStatus.value
+        if (taskStatus is TaskStatus.InProgress) {
+            appState.putTaskStatus(
+                taskStatus.copy(progress = progress.toFloat() / 100f)
+            )
+        }
+    }
+
+    /**
+     * 上次导出途中应用被结束时，记录会停留在进行中，移除后才能重新添加
+     */
+    private suspend fun removeInterruptedRecords() {
+        val outRecordDao = appDatabase.outRecordDao()
+        outRecordDao.getAllByStatus(OutRecord.STATUS_IN_PROGRESS).forEach {
+            outRecordDao.delete(it)
+        }
+    }
+
+    /**
+     * 取消正在进行的任务，或移除出错的任务，之后会自动开始队列中的下一个任务
+     */
+    suspend fun cancelTask() {
+        val status = appState.taskStatus.value
+        if (status is TaskStatus.InIdle) {
+            return
+        }
+        val outRecordDao = appDatabase.outRecordDao()
+        outRecordDao.findByPath(status.entryDirPath)
+            ?.takeIf { it.status != OutRecord.STATUS_SUCCESS }
+            ?.let { outRecordDao.delete(it) }
+        if (status is TaskStatus.Error) {
+            appState.putTaskStatus(TaskStatus.InIdle)
+            return
+        }
+        isCancelRequested = true
+        if (remoteOutFile != null) {
+            val isKilled = withContext(Dispatchers.IO) { RemoteServiceUtil.killUserService() }
+            if (!isKilled) {
+                appState.putTaskStatus(TaskStatus.InIdle)
+            }
+        } else {
+            exportJob?.cancel()
+            FFmpegRunner.cancel()
         }
     }
 
@@ -410,27 +527,11 @@ class BiliDownService :
         inputFile: File,
         outFile: File
     ) {
-
-        val fileInputStream = FileInputStream(inputFile)
-        val fileOutputStream = FileOutputStream(outFile)
-        val buffer = ByteArray(1024)
-        var byteRead: Int
-        while (-1 != fileInputStream.read(buffer).also { byteRead = it }) {
-            fileOutputStream.write(buffer, 0, byteRead)
+        FileInputStream(inputFile).use { input ->
+            FileOutputStream(outFile).use { output ->
+                input.copyToCancellable(output)
+            }
         }
-        fileInputStream.close()
-        fileOutputStream.flush()
-        fileOutputStream.close()
-
-        val currentStatus = appState.taskStatus.value
-        putOutRecord(
-            currentStatus.entryDirPath,
-            outFile.path,
-            outFile.name,
-            currentStatus.cover,
-            status = OutRecord.STATUS_SUCCESS
-        )
-        appState.putTaskStatus(TaskStatus.InIdle)
     }
 
     private suspend fun copyFile(
@@ -438,18 +539,9 @@ class BiliDownService :
         outFile: File
     ) {
         inputFile.copyToTemp(outFile)
-        val currentStatus = appState.taskStatus.value
-        putOutRecord(
-            currentStatus.entryDirPath,
-            outFile.path,
-            outFile.name,
-            currentStatus.cover,
-            status = OutRecord.STATUS_SUCCESS
-        )
-        appState.putTaskStatus(TaskStatus.InIdle)
     }
 
-    private fun mergerVideoAndAudio(
+    private suspend fun mergerVideoAndAudio(
         videoFile: File,
         audioFile: File,
         outFile: File,
@@ -457,44 +549,27 @@ class BiliDownService :
         if (!outFile.parentFile!!.exists()) {
             outFile.parentFile!!.mkdir()
         }
+        if (Av1Muxer.isAv1(videoFile)) {
+            Av1Muxer.merge(videoFile, audioFile, outFile, ::updateProgress)
+            return
+        }
         val commands = RxFFmpegCommandList().apply {
             append("-i")
             append(videoFile.absolutePath)
             append("-i")
             append(audioFile.absolutePath)
-            append("-c:v")
+            append("-c")
             append("copy")
             append("-strict")
             append("experimental")
             append(outFile.absolutePath)
         }.build()
         //开始执行FFmpeg命令
-        val myRxFFmpegSubscriber = object : MyRxFFmpegSubscriber(
-            appState,
-//            getTempPath()
-        ) {
-            override fun onFinish() {
-                val currentStatus = appState.taskStatus.value
-                launch {
-                    putOutRecord(
-                        currentStatus.entryDirPath,
-                        outFile.path,
-                        outFile.name,
-                        currentStatus.cover,
-                        status = OutRecord.STATUS_SUCCESS
-                    )
-                }
-                val tempPath = getTempPath()
-                File(tempPath).deleteRecursively()
-                super.onFinish()
-            }
-        }
-        RxFFmpegInvoke.getInstance()
-            .runCommandRxJava(commands)
-            .subscribe(myRxFFmpegSubscriber)
+        currentCoroutineContext().ensureActive()
+        FFmpegRunner.run(commands, ::updateProgress)
     }
 
-    private fun mergerVideos(
+    private suspend fun mergerVideos(
         videoFiles: List<File>,
         outFile: File,
     ) {
@@ -522,26 +597,8 @@ class BiliDownService :
             append(outFile.absolutePath)
         }.build()
         //开始执行FFmpeg命令
-        val myRxFFmpegSubscriber = object : MyRxFFmpegSubscriber(appState) {
-            override fun onFinish() {
-                val currentStatus = appState.taskStatus.value
-                launch {
-                    putOutRecord(
-                        currentStatus.entryDirPath,
-                        outFile.path,
-                        outFile.name,
-                        currentStatus.cover,
-                        status = OutRecord.STATUS_SUCCESS
-                    )
-                }
-                val tempPath = getTempPath()
-                File(tempPath).deleteRecursively()
-                super.onFinish()
-            }
-        }
-        RxFFmpegInvoke.getInstance()
-            .runCommandRxJava(commands)
-            .subscribe(myRxFFmpegSubscriber)
+        currentCoroutineContext().ensureActive()
+        FFmpegRunner.run(commands, ::updateProgress)
     }
 
     private suspend fun putOutRecord(
@@ -588,7 +645,7 @@ class BiliDownService :
         title: String,
         cover: String,
     ) {
-        launch {
+        exportScope.launch {
             putOutRecord(
                 entryDirPath, outFilePath, title, cover,
                 status = OutRecord.STATUS_SUCCESS
@@ -611,18 +668,15 @@ class BiliDownService :
     suspend fun startTask(
         task: OutRecord,
     ) {
+        // 先标记再开始，避免覆盖任务很快结束后写入的状态
+        val outRecordDao = appDatabase.outRecordDao()
+        outRecordDao.update(task.copy(status = OutRecord.STATUS_IN_PROGRESS))
         val isSuccess = exportBiliVideo(
             task.entryDirPath,
             File(task.outFilePath)
         )
-        if (isSuccess) {
-            putOutRecord(
-                task.entryDirPath,
-                task.outFilePath,
-                task.title,
-                task.cover,
-                status = OutRecord.STATUS_IN_PROGRESS
-            )
+        if (!isSuccess) {
+            outRecordDao.update(task)
         }
     }
 

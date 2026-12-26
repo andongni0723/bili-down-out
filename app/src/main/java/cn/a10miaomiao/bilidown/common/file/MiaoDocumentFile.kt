@@ -9,6 +9,7 @@ import android.os.Environment
 import android.provider.DocumentsContract
 import androidx.annotation.RequiresApi
 import androidx.documentfile.provider.DocumentFile
+import cn.a10miaomiao.bilidown.common.copyToCancellable
 import java.io.BufferedReader
 import java.io.File
 import java.io.FileOutputStream
@@ -177,16 +178,11 @@ class MiaoDocumentFile(
         tempFile: File
     ) {
         val fileUri = documentFile.uri
-        val fileInputStream = context.contentResolver.openInputStream(fileUri)!!
-        val fileOutputStream = FileOutputStream(tempFile)
-        val buffer = ByteArray(1024)
-        var byteRead: Int
-        while (-1 != fileInputStream.read(buffer).also { byteRead = it }) {
-            fileOutputStream.write(buffer, 0, byteRead)
+        context.contentResolver.openInputStream(fileUri)!!.use { input ->
+            FileOutputStream(tempFile).use { output ->
+                input.copyToCancellable(output)
+            }
         }
-        fileInputStream.close()
-        fileOutputStream.flush()
-        fileOutputStream.close()
     }
 
 }

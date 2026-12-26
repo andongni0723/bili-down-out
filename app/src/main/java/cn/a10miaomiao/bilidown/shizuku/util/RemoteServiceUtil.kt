@@ -24,6 +24,11 @@ object RemoteServiceUtil {
     private var mChannel = Channel<IUserService>()
     private var mUserService: IUserService? = null
 
+    /**
+     * 用户服务进程结束（包括崩溃）时的回调
+     */
+    var onUserServiceDied: (() -> Unit)? = null
+
     @Throws(TimeoutCancellationException::class)
     suspend fun getUserService(): IUserService{
         MiaoLog.debug { "getUserService" }
@@ -34,6 +39,20 @@ object RemoteServiceUtil {
         }
     }
 
+
+    /**
+     * 结束用户服务进程，进程内的导出任务会随之终止
+     * @return 进程是否在运行
+     */
+    fun killUserService(): Boolean {
+        val service = mUserService ?: return false
+        try {
+            service.exit()
+        } catch (e: RemoteException) {
+            MiaoLog.debug { "user service exited" }
+        }
+        return true
+    }
 
     private val userServiceConnection: ServiceConnection = object : ServiceConnection {
         override fun onServiceConnected(componentName: ComponentName, binder: IBinder?) {
@@ -60,6 +79,7 @@ object RemoteServiceUtil {
         override fun onServiceDisconnected(componentName: ComponentName) {
             MiaoLog.debug { "onServiceDisconnected" }
             mUserService = null
+            onUserServiceDied?.invoke()
         }
     }
 

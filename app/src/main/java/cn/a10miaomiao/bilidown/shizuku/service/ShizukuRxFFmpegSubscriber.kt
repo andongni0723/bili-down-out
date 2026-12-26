@@ -17,17 +17,40 @@ class ShizukuRxFFmpegSubscriber(
     val videoOutInfo: VideoOutInfo,
     val callback: ProgressCallback?
 ) : RxFFmpegSubscriber() {
+    private val outFile = File(videoOutInfo.outFilePath)
+
+    @Volatile
+    private var isRunning = false
+
+    fun begin() {
+        isRunning = true
+        callback?.onStart(videoOutInfo)
+    }
+
+    /**
+     * 导出未完成时，删除不完整的导出文件
+     */
+    fun discardUnfinishedOutput() {
+        if (isRunning) {
+            isRunning = false
+            outFile.delete()
+            deleteFfTxtFile()
+        }
+    }
+
+    private fun deleteFfTxtFile() {
+        File(outFile.parent, ".ff.txt").delete()
+    }
+
     override fun onError(message: String?) {
+        discardUnfinishedOutput()
         callback?.onError(videoOutInfo, message)
     }
 
     override fun onFinish() {
+        isRunning = false
         callback?.onFinish(videoOutInfo)
-        val outFile = File(videoOutInfo.outFilePath)
-        val ffTxtFile = File(outFile.parent, ".ff.txt")
-        if (ffTxtFile.exists()) {
-            ffTxtFile.delete()
-        }
+        deleteFfTxtFile()
         if (outFile.exists()) {
             // 设置读写权限
             changeFolderPermission(outFile)
@@ -39,6 +62,7 @@ class ShizukuRxFFmpegSubscriber(
     }
 
     override fun onCancel() {
+        discardUnfinishedOutput()
         callback?.onCancel(videoOutInfo)
     }
 
